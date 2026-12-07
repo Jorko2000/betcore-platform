@@ -1,0 +1,15 @@
+global:
+  scrape_interval: 15s
+scrape_configs:
+  - job_name: sportsbook
+    metrics_path: /actuator/prometheus
+    static_configs: [{ targets: ['sportsbook-service:8081'] }]
+  - job_name: wallet
+    metrics_path: /actuator/prometheus
+    static_configs: [{ targets: ['wallet-service:8082'] }]
+  - job_name: betting
+    metrics_path: /actuator/prometheus
+    static_configs: [{ targets: ['betting-service:8083'] }]
+  - job_name: settlement
+    metrics_path: /actuator/prometheus
+    static_configs: [{ targets: ['settlement-service:8084'] }]

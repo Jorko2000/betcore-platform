@@ -1,0 +1,10 @@
+apiVersion: 1
+providers:
+  - name: BetCore
+    orgId: 1
+    folder: BetCore
+    type: file
+    disableDeletion: false
+    editable: true
+    options:
+      path: /var/lib/grafana/dashboards/betcore

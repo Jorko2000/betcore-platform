@@ -1,0 +1,197 @@
+name: betcore-platform
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    mem_limit: 768m
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-betcore}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-betcore_local_password}
+      POSTGRES_DB: postgres
+    ports: ["${BETCORE_POSTGRES_PORT:-55432}:5432"]
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./infra/postgres/init-multiple-databases.sh:/docker-entrypoint-initdb.d/01-init-databases.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-betcore} -d postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    mem_limit: 192m
+    command: ["redis-server", "--appendonly", "yes"]
+    ports: ["${BETCORE_REDIS_PORT:-56379}:6379"]
+    volumes: ["redis-data:/data"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redpanda:
+    image: redpandadata/redpanda:v25.2.1
+    restart: unless-stopped
+    mem_limit: 1536m
+    command:
+      - redpanda
+      - start
+      - --overprovisioned
+      - --smp
+      - "1"
+      - --memory
+      - 1G
+      - --reserve-memory
+      - 0M
+      - --node-id
+      - "0"
+      - --check=false
+      - --kafka-addr
+      - internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr
+      - internal://redpanda:9092,external://localhost:${BETCORE_REDPANDA_PORT:-29093}
+    ports: ["${BETCORE_REDPANDA_PORT:-29093}:19092", "${BETCORE_REDPANDA_ADMIN_PORT:-19644}:9644"]
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster info --brokers=localhost:9092 >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  sportsbook-service:
+    build:
+      context: .
+      dockerfile: sportsbook-service/Dockerfile
+    restart: unless-stopped
+    init: true
+    mem_limit: 768m
+    environment:
+      SERVER_PORT: 8081
+      SPRING_DATA_REDIS_PORT: 6379
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/betcore_sportsbook
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:-betcore}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-betcore_local_password}
+      SPRING_DATA_REDIS_HOST: redis
+      SPRING_KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+    ports: ["${BETCORE_SPORTSBOOK_PORT:-8281}:8081"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      redpanda: { condition: service_healthy }
+
+  wallet-service:
+    build:
+      context: .
+      dockerfile: wallet-service/Dockerfile
+    restart: unless-stopped
+    init: true
+    mem_limit: 768m
+    environment:
+      SERVER_PORT: 8082
+      SPRING_DATA_REDIS_PORT: 6379
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/betcore_wallet
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:-betcore}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-betcore_local_password}
+      SPRING_DATA_REDIS_HOST: redis
+      SPRING_KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+    ports: ["${BETCORE_WALLET_PORT:-8282}:8082"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      redpanda: { condition: service_healthy }
+
+  betting-service:
+    build:
+      context: .
+      dockerfile: betting-service/Dockerfile
+    restart: unless-stopped
+    init: true
+    mem_limit: 768m
+    environment:
+      SERVER_PORT: 8083
+      SPRING_DATA_REDIS_PORT: 6379
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/betcore_betting
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:-betcore}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-betcore_local_password}
+      SPRING_DATA_REDIS_HOST: redis
+      SPRING_KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      CLIENTS_SPORTSBOOK_URL: http://sportsbook-service:8081
+      CLIENTS_WALLET_URL: http://wallet-service:8082
+    ports: ["${BETCORE_BETTING_PORT:-8283}:8083"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redpanda: { condition: service_healthy }
+      sportsbook-service: { condition: service_healthy }
+      wallet-service: { condition: service_healthy }
+
+  settlement-service:
+    build:
+      context: .
+      dockerfile: settlement-service/Dockerfile
+    restart: unless-stopped
+    init: true
+    mem_limit: 768m
+    environment:
+      SERVER_PORT: 8084
+      SPRING_DATA_REDIS_PORT: 6379
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/betcore_settlement
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:-betcore}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-betcore_local_password}
+      SPRING_DATA_REDIS_HOST: redis
+      SPRING_KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      CLIENTS_WALLET_URL: http://wallet-service:8082
+    ports: ["${BETCORE_SETTLEMENT_PORT:-8284}:8084"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redpanda: { condition: service_healthy }
+      wallet-service: { condition: service_healthy }
+
+  web-client:
+    build:
+      context: ./web-client
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    mem_limit: 128m
+    ports: ["${BETCORE_WEB_PORT:-5273}:80"]
+    # Keep the web UI available even if an API is unhealthy; it reports API errors in-page.
+    depends_on:
+      sportsbook-service: { condition: service_started }
+      wallet-service: { condition: service_started }
+      betting-service: { condition: service_started }
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    restart: unless-stopped
+    mem_limit: 512m
+    volumes:
+      - ./infra/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports: ["${BETCORE_PROMETHEUS_PORT:-9290}:9090"]
+    depends_on:
+      sportsbook-service: { condition: service_healthy }
+      wallet-service: { condition: service_healthy }
+      betting-service: { condition: service_healthy }
+      settlement-service: { condition: service_healthy }
+
+  grafana:
+    image: grafana/grafana:12.1.1
+    restart: unless-stopped
+    mem_limit: 384m
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/grafana/dashboards:/var/lib/grafana/dashboards/betcore:ro
+    ports: ["${BETCORE_GRAFANA_PORT:-3300}:3000"]
+    depends_on: [prometheus]
+
+volumes:
+  postgres-data:
+  redis-data:
+  grafana-data:
